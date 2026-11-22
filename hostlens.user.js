@@ -2052,7 +2052,7 @@
     // `progress(text, done, total)` feeds the status line and the bar. Failures get one more pass at the end.
     const MAX_ORDER = 500; // addresses per order run; the portal's own limits stop it earlier if they are lower
 
-    async function attachAll(ips, progress) {
+    async function attachAllUi(ips, progress) {
       let pending = ips.filter(isFree);
       const total = pending.length;
       let done = 0;
@@ -2085,7 +2085,7 @@
     }
 
     // Same approach as attach: one at a time, each result checked before moving on.
-    async function detachAll(ips, progress) {
+    async function detachAllUi(ips, progress) {
       let pending = ips.filter(isAttached);
       const total = pending.length;
       let done = 0;
@@ -2127,7 +2127,7 @@
       return !!(await waitFor(() => !modalWith('IP address termination'), 15000));
     }
 
-    async function terminateAll(ips, progress) {
+    async function terminateAllUi(ips, progress) {
       const failed = [];
       let n = 0;
       for (const ip of ips) {
@@ -2182,7 +2182,7 @@
       }
     }
 
-    async function orderMany(count, progress) {
+    async function orderManyUi(count, progress) {
       let done = 0;
       for (let i = 1; i <= count; i++) {
         progress(`Заказ ${i}/${count}`, done, count);
@@ -2196,6 +2196,148 @@
         done++;
       }
       return { done, total: count, failed: count - done };
+    }
+
+    /* ---- the fast path: the same operations the portal's buttons perform, sent to its API in parallel ----
+     * Order: POST /v1/projects/<id>/ips {region}; attach: PUT /v1/ips/<id> {targeted_to: <server id>};
+     * detach: PUT /v1/ips/<id> {targeted_to: ""}; terminate: DELETE /v1/ips/<id>. These are exactly the requests the
+     * portal's own buttons send (the portal waits for each one and reloads the list in between, which is the slow part).
+     * Anything that cannot be done this way (no credentials seen yet, a failed lookup) falls back to the buttons. */
+    const API_PARALLEL = 5;
+
+    async function cherryWrite(method, path, body) {
+      for (let attempt = 0; ; attempt++) {
+        const response = await fetch(CHERRY_API + path, {
+          method,
+          headers: { authorization: cherryApi.auth, accept: 'application/json', 'content-type': 'application/json' },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        if (response.ok) return response.status === 204 ? null : response.json().catch(() => null);
+        if ((response.status === 429 || response.status >= 500) && attempt < 3) {
+          await sleep(1000 * (attempt + 1)); // too many requests or a hiccup: back off and try again
+          continue;
+        }
+        let detail = '';
+        try { detail = (await response.json()).message || ''; } catch (e) { /* no body */ }
+        throw new Error(`${response.status}${detail ? ` ${detail}` : ''}`);
+      }
+    }
+
+    // Runs `worker` over `items`, at most `limit` at a time; never rejects: every result is { ok, value | error }.
+    async function pool(items, limit, worker) {
+      const results = new Array(items.length);
+      let next = 0;
+      const lane = async () => {
+        while (next < items.length) {
+          const i = next++;
+          results[i] = await worker(items[i], i).then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
+      return results;
+    }
+
+    const serverIdOnPage = () => (/\/servers\/(\d+)/.exec(location.pathname) || [])[1] || null;
+
+    // The project's floating IPs by address (the cards do not carry the ids the API needs).
+    async function floatingByAddress() {
+      if (!cherryApi.auth) return null;
+      try {
+        const list = await loadProjectFloating({ origin: CHERRY_API, auth: cherryApi.auth });
+        return list && new Map(list.map((ip) => [ip.address, ip]));
+      } catch (e) {
+        return null;
+      }
+    }
+
+    // Makes the portal's page show the new state: leave the list for its sibling tab and come back (these are the
+    // portal's own links, so it reloads the data the way it does when you click through).
+    async function refreshPortalList() {
+      const here = location.pathname.replace(/\/$/, '');
+      const sibling = here.replace(/\/floating-ips$/, '/subnets');
+      const link = (href) => [...document.querySelectorAll('a[href]')].find((a) => a.getAttribute('href').replace(/\/$/, '') === href);
+      const away = sibling !== here && link(sibling);
+      if (!away) return;
+      away.click();
+      if (!(await waitFor(() => location.pathname.replace(/\/$/, '') === sibling, 4000))) return;
+      const back = await waitFor(() => link(here), 4000);
+      if (back) back.click();
+    }
+
+    // job(ip, apiObject) does one address; check(apiObjectNow) says whether the address ended up as intended.
+    async function apiBatch(label, ips, progress, job, check) {
+      const known = await floatingByAddress();
+      if (!known) return null; // not possible right now: use the buttons
+      const total = ips.length;
+      const failed = [];
+      let finished = 0;
+      progress(`${label} 0/${total}`, 0, total);
+      await pool(ips, API_PARALLEL, async (ip) => {
+        try {
+          const object = known.get(ip);
+          if (!object) throw new Error('нет в списке проекта');
+          await job(ip, object);
+        } catch (e) {
+          failed.push(ip);
+        }
+        finished++;
+        progress(`${label} ${finished}/${total}`, finished, total);
+      });
+      // trust, but verify: read the state back instead of believing the responses
+      const now = await floatingByAddress();
+      const wrong = now ? ips.filter((ip) => !failed.includes(ip) && !check(now.get(ip))) : [];
+      failed.push(...wrong);
+      await refreshPortalList();
+      return { done: total - failed.length, total, failed };
+    }
+
+    async function attachAll(ips, progress) {
+      const pending = ips.filter(isFree);
+      const server = serverIdOnPage();
+      const result = server && await apiBatch('Attach', pending, progress,
+        (ip, object) => cherryWrite('PUT', `/v1/ips/${object.id}`, { targeted_to: Number(server) }),
+        (object) => !!object && !!object.targeted_to && String(object.targeted_to.href || '').endsWith(`/servers/${server}`));
+      return result || attachAllUi(ips, progress);
+    }
+
+    async function detachAll(ips, progress) {
+      const pending = ips.filter(isAttached);
+      const result = await apiBatch('Detach', pending, progress,
+        (ip, object) => cherryWrite('PUT', `/v1/ips/${object.id}`, { targeted_to: '' }),
+        (object) => !!object && !object.targeted_to);
+      return result || detachAllUi(ips, progress);
+    }
+
+    // Only addresses that are free right now (checked again against the API just before deleting) are removed.
+    async function terminateAll(ips, progress) {
+      const pending = ips.filter(isFree);
+      const result = await apiBatch('Terminate', pending, progress, async (ip, object) => {
+        const current = await (await fetch(`${CHERRY_API}/v1/ips/${object.id}`, { headers: { authorization: cherryApi.auth, accept: 'application/json' } })).json();
+        if (current.targeted_to) throw new Error('адрес занят'); // never delete an attached address
+        await cherryWrite('DELETE', `/v1/ips/${object.id}`);
+      }, (object) => !object);
+      return result || terminateAllUi(ips, progress);
+    }
+
+    async function orderMany(count, progress, region) {
+      const project = (/\/projects\/(\d+)/.exec(location.pathname) || [])[1];
+      if (!region || !project || !cherryApi.auth) return orderManyUi(count, progress);
+      let finished = 0;
+      let ok = 0;
+      let reason = '';
+      progress(`Заказ 0/${count}`, 0, count);
+      await pool(Array.from({ length: count }), API_PARALLEL, async () => {
+        try {
+          await cherryWrite('POST', `/v1/projects/${project}/ips`, { region });
+          ok++;
+        } catch (e) {
+          reason = reason || e.message;
+        }
+        finished++;
+        progress(`Заказ ${finished}/${count}`, finished, count);
+      });
+      await refreshPortalList();
+      return { done: ok, total: count, failed: count - ok, reason };
     }
 
     const fip = { selected: new Set(), busy: false, status: '', progress: null, confirm: null, ui: null };
@@ -2227,7 +2369,8 @@
         const result = await job(progress);
         const failed = result.failed && result.failed.length ? `, не удалось: ${Array.isArray(result.failed) ? result.failed.join(', ') : result.failed}` : '';
         const of = result.total != null ? ` из ${result.total}` : '';
-        fip.status = `${title}: готово ${result.done}${of}${failed}`;
+        const why = result.reason ? ` (${result.reason})` : '';
+        fip.status = `${title}: готово ${result.done}${of}${failed}${why}`;
         showToast(fip.status);
       } catch (err) {
         console.error('[hostlens]', err);
@@ -2270,7 +2413,7 @@
       askConfirm(
         `Купить ${count} × floating IP${offer.region ? ` (${offer.region})` : ''}: ${offer.price} ${offer.currency}/ч каждый. ` +
         `Итого ≈ ${hourly.toFixed(3)} ${offer.currency}/ч, ≈ ${(hourly * HOURS_PER_MONTH).toFixed(2)} ${offer.currency} в месяц.`,
-        () => runBatch('Заказ', (progress) => orderMany(count, progress)),
+        () => runBatch('Заказ', (progress) => orderMany(count, progress, (/\b[A-Z]{2}-[A-Za-z][A-Za-z-]*\b/.exec(offer.region || '') || [])[0])),
       );
     }
 
