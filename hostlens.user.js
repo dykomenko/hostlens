@@ -370,6 +370,9 @@
     return found;
   }
 
+  // A pasted list ("1.2.3.4, 1.2.3.5", one per line, with or without /32) as bare addresses, each once.
+  const parseIpList = (text) => [...new Set(extractIps(text).map((ip) => ip.replace(/\/\d+$/, '')))];
+
   function parseFlexibleNumber(value) {
     const compact = String(value || '').replace(/\s+/g, '');
     if (!compact) return NaN;
@@ -566,7 +569,7 @@
       formatMoney, formatMoneyMap, formatDate, plural, daysUntil,
       extractIps, parseTrafficValue, subnetHosts, formatNetplan, formatIpList, widenIpsUrl, uniqueNames,
       widenTicketsUrl, isTicketsUrl, sortTicketsNewestFirst, serverFloatingRequest, mergeServerFloating,
-      cherryBilling, coverage, coverAllCents, topUpFromSlider, sliderFromTopUp, coverageText,
+      cherryBilling, coverage, coverAllCents, topUpFromSlider, sliderFromTopUp, coverageText, parseIpList,
     };
     return;
   }
@@ -701,6 +704,7 @@
     .hl-fip-label { color: #6b7280; }
     .hl-fip-sep { flex: 0 0 1px; align-self: stretch; background: #e5e7eb; margin: 0 4px; }
     .hl-fip-qty { width: 52px; padding: 2px 6px; border: 1px solid #d1d5db; border-radius: 4px; font: inherit; }
+    .hl-fip-list { width: 250px; max-width: 100%; padding: 2px 6px; border: 1px solid #d1d5db; border-radius: 4px; font: inherit; }
     .hl-fip-status { color: #6b7280; }
     .hl-fip-btn {
       padding: 2px 10px; border: 1px solid #d1d5db; border-radius: 4px; background: #fff; color: #374151;
@@ -765,7 +769,7 @@
     html.dark .hl-fip-count, html.dark .hl-fip-label, html.dark .hl-fip-status, html.dark .hl-sup-stats, html.dark .hl-month { color: #9ca3af; }
     html.dark .hl-fip-sep { background: #262b38; }
     html.dark .hl-fip-progress { background: #262b38; }
-    html.dark .hl-fip-qty, html.dark .hl-sup-select { background: #1b1f2b; border-color: #374151; color: #e5e7eb; color-scheme: dark; }
+    html.dark .hl-fip-qty, html.dark .hl-fip-list, html.dark .hl-sup-select { background: #1b1f2b; border-color: #374151; color: #e5e7eb; color-scheme: dark; }
     html.dark .hl-fip-btn, html.dark .hl-copy, html.dark .hl-sup-btn { background: #1b1f2b; border-color: #374151; color: #d1d5db; }
     html.dark .hl-fip-btn:hover:not(:disabled), html.dark .hl-copy:hover, html.dark .hl-sup-btn:hover { background: #262b38; border-color: #4b5563; }
     html.dark .hl-copy.hl-ok { background: rgba(34, 197, 94, .18); border-color: rgba(34, 197, 94, .6); color: #86efac; }
@@ -2043,9 +2047,10 @@
     }
 
     // One address at a time: click, wait until the portal shows that very address as done, then the next.
-    // It is slower than sending everything at once but every step is checked and visible in the progress bar.
+    // Every step is checked and visible in the progress bar; there is no fixed pause between steps, the next one
+    // starts as soon as the portal has shown the result of the previous one.
     // `progress(text, done, total)` feeds the status line and the bar. Failures get one more pass at the end.
-    const PAUSE_BETWEEN = 800;
+    const MAX_ORDER = 500; // addresses per order run; the portal's own limits stop it earlier if they are lower
 
     async function attachAll(ips, progress) {
       let pending = ips.filter(isFree);
@@ -2061,7 +2066,6 @@
           // Once attached, the portal's list for this server often stops returning the address, so a card that
           // disappears counts as done just like one that switches to "attached".
           if (await waitFor(() => !isFree(ip), 30000)) done++;
-          await sleep(PAUSE_BETWEEN);
         }
         pending = pending.filter(isFree);
       }
@@ -2092,7 +2096,6 @@
           if (!option) continue;
           option.click();
           if (await waitFor(() => isFree(ip), 30000)) done++;
-          await sleep(PAUSE_BETWEEN);
         }
         pending = pending.filter(isAttached);
       }
@@ -2130,7 +2133,6 @@
       for (const ip of ips) {
         progress(`Terminate ${++n}/${ips.length}: ${ip}`, n - 1, ips.length);
         if (!(await terminateOne(ip))) failed.push(ip);
-        await sleep(PAUSE_BETWEEN);
       }
       progress(`Terminate ${n - failed.length}/${ips.length}`, n - failed.length, ips.length);
       return { done: ips.length - failed.length, total: ips.length, failed };
@@ -2192,7 +2194,6 @@
         order.click();
         if (!(await waitFor(() => !modalWith('Floating IP Order'), 15000))) break; // the dialog stayed: an error, stop
         done++;
-        await sleep(400);
       }
       return { done, total: count, failed: count - done };
     }
@@ -2248,7 +2249,7 @@
 
     async function startOrder() {
       const input = fip.ui.qty;
-      const count = Math.max(1, Math.min(20, parseInt(input.value, 10) || 1));
+      const count = Math.max(1, Math.min(MAX_ORDER, parseInt(input.value, 10) || 1));
       input.value = String(count);
       fip.busy = true;
       fip.status = 'Читаю цену в диалоге заказа…';
@@ -2311,9 +2312,30 @@
         refreshFipBar();
       });
 
+      // "Select by list": paste addresses, the cards with exactly those addresses get selected.
+      const list = el('input', 'hl-fip-list');
+      list.type = 'text';
+      list.placeholder = 'Выделить по списку: 1.2.3.4, 1.2.3.5…';
+      list.title = 'Вставьте адреса через запятую, пробел или с новой строки: выделятся карточки с этими адресами (Enter или «Выделить»)';
+      list.addEventListener('paste', (e) => {
+        // an <input> would glue pasted lines together, so the text is taken from the clipboard and flattened here
+        const text = e.clipboardData && e.clipboardData.getData('text');
+        if (!text) return;
+        e.preventDefault();
+        list.value = text.replace(/\s+/g, ' ').trim();
+        selectListed(list.value);
+      });
+      list.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter') return;
+        e.preventDefault();
+        selectListed(list.value);
+      });
+
       const ui = {
         all,
         target,
+        list,
+        pick: button('Выделить', () => selectListed(list.value)),
         count: el('span', 'hl-fip-count'),
         attach: button('Attach', () => runBatch('Attach', (progress) => attachAll(selectedIps(), progress))),
         detach: button('Detach', () => runBatch('Detach', (progress) => detachAll(selectedIps(), progress))),
@@ -2333,19 +2355,40 @@
       };
       ui.qty.type = 'number';
       ui.qty.min = '1';
-      ui.qty.max = '20';
+      ui.qty.max = String(MAX_ORDER);
       ui.qty.value = '1';
       ui.qty.title = 'Сколько IP заказать';
 
       const bar = el('div', 'hl-fip');
       const row = el('div', 'hl-fip-row');
       ui.actions = [ui.attach, ui.detach, ui.terminate, ui.sep = el('span', 'hl-fip-sep'), ui.orderLabel = el('span', 'hl-fip-label', 'Заказать:'), ui.qty, ui.order];
-      row.append(all, ui.count, target, ui.attach, ui.detach, ...VARIANT_BUTTONS(), ui.terminate,
+      row.append(all, ui.count, target, list, ui.pick, ui.attach, ui.detach, ...VARIANT_BUTTONS(), ui.terminate,
         ui.sep, ui.orderLabel, ui.qty, ui.order, ui.status);
       ui.bar.append(el('i'));
       bar.append(row, ui.bar, ui.confirm);
       fip.ui = ui;
       return bar;
+    }
+
+    // Replaces the selection with the cards whose address is in `text`; says which addresses are not on this page.
+    function selectListed(text) {
+      const wanted = parseIpList(text);
+      if (!wanted.length) {
+        showToast('В тексте нет IP-адресов');
+        return;
+      }
+      const cards = new Map(fipCards().map((card) => [fipAddress(card), card]));
+      const found = wanted.filter((ip) => cards.has(ip));
+      const missing = wanted.filter((ip) => !cards.has(ip));
+      fip.selected.clear();
+      found.forEach((ip) => fip.selected.add(ip));
+      syncFipCards();
+      refreshFipBar();
+      const message = `Выделено ${found.length} из ${wanted.length}` + (missing.length ? `, не найдены на странице: ${missing.join(', ')}` : '');
+      fip.status = message;
+      refreshFipBar();
+      showToast(message);
+      if (found.length) cards.get(found[0]).scrollIntoView({ block: 'center', behavior: 'smooth' });
     }
 
     // "Select by target": the free addresses plus one entry per server name found on the cards.

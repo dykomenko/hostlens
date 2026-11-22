@@ -427,3 +427,10 @@ test('coverage: more balance moves the first outage later', () => {
   assert.equal(core.coverageText(null, today, '€'), null);
   assert.match(core.coverageText({ outage: null, short: 0, names: [] }, today, '€').head, /хватит на 3\+ года/);
 });
+
+test('parseIpList takes commas, spaces and lines, drops masks and repeats', () => {
+  assert.deepEqual(core.parseIpList('88.216.63.50, 88.216.63.52, 88.216.63.59, 88.216.63.64'),
+    ['88.216.63.50', '88.216.63.52', '88.216.63.59', '88.216.63.64']);
+  assert.deepEqual(core.parseIpList('10.0.0.1/32\n10.0.0.2\r\n10.0.0.1'), ['10.0.0.1', '10.0.0.2']);
+  assert.deepEqual(core.parseIpList('нет адресов 999.1.1.1'), []);
+});
