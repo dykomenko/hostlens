@@ -2004,8 +2004,7 @@
     }
 
     const FIP_ORDER = 'button[data-context="order_floating_ip"]';
-    // The project-wide page has no floating-IP order button, only the general "order IP" one. There the panel is
-    // read-only: select and copy, no Attach/Detach/Terminate/Buy.
+    // The project-wide page supports selection, copying and detaching. It has no destination for Attach.
     const FIP_PROJECT = '[data-context="view_project_floating_ips"]';
     // The project page has no order button either; the bar goes under the page's header row.
     const FIP_PROJECT_HEADER = '.grid > div.flex.items-center.justify-between';
@@ -2300,11 +2299,17 @@
       return result || attachAllUi(ips, progress);
     }
 
-    async function detachAll(ips, progress) {
+    async function detachAll(ips, progress, { projectPage = false } = {}) {
       const pending = ips.filter(isAttached);
       const result = await apiBatch('Detach', pending, progress,
-        (ip, object) => cherryWrite('PUT', `/v1/ips/${object.id}`, { targeted_to: '' }),
-        (object) => !!object && !object.targeted_to);
+        (ip, object) => {
+          if (!object.targeted_to) throw new Error('адрес уже свободен');
+          return cherryWrite('PUT', `/v1/ips/${object.id}`, { targeted_to: '' });
+        },
+        (object) => !!object && !object.targeted_to && !object.routed_to);
+      if (!result && projectPage) {
+        return { done: 0, total: pending.length, failed: pending, reason: 'Не удалось прочитать список IP через API' };
+      }
       return result || detachAllUi(ips, progress);
     }
 
@@ -2481,7 +2486,18 @@
         pick: button('Выделить', () => selectListed(list.value)),
         count: el('span', 'hl-fip-count'),
         attach: button('Attach', () => runBatch('Attach', (progress) => attachAll(selectedIps(), progress))),
-        detach: button('Detach', () => runBatch('Detach', (progress) => detachAll(selectedIps(), progress))),
+        detach: button('Detach', () => {
+          const projectPage = isLite();
+          const ips = selectedIps().filter(isAttached);
+          if (!ips.length) return;
+          if (!projectPage) return runBatch('Detach', (progress) => detachAll(ips, progress));
+          const path = location.pathname;
+          const targets = ips.map((ip) => `${ip} → ${fipTarget(fipCard(ip)) || 'привязанный сервер'}`);
+          askConfirm(`Снять привязку у ${ips.length} IP? ${targets.join(', ')}`, () => {
+            if (location.pathname !== path) return;
+            return runBatch('Detach', (progress) => detachAll(ips, progress, { projectPage }));
+          });
+        }),
         terminate: button('Terminate…', () => {
           const ips = selectedIps().filter(isFree);
           askConfirm(
@@ -2551,7 +2567,7 @@
       const free = ips.filter(isFree).length;
       const attached = ips.filter(isAttached).length;
       const lite = isLite();
-      for (const node of ui.actions) node.style.display = lite ? 'none' : '';
+      for (const node of ui.actions) node.style.display = lite && node !== ui.detach ? 'none' : '';
       fillTargets(ui.target);
       ui.count.textContent = ips.length ? `Выбрано: ${ips.length}` : 'Ничего не выбрано';
       ui.all.checked = cards.length > 0 && cards.every((card) => fip.selected.has(fipAddress(card)));
