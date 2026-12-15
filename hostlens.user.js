@@ -165,34 +165,39 @@
    */
   function runway(items, { today, balance }) {
     if (!balance) return null;
-    const limit = addMonths(today, RUNWAY_MONTHS);
+    const groups = renewalGroups(items, today, addMonths(today, RUNWAY_MONTHS), balance.currency);
+    if (!groups.length) return null;
+    for (const { when, total, charges } of groups) {
+      if (total > balance.cents) {
+        const names = charges.sort((a, b) => b.cents - a.cents).map((e) => e.name);
+        return { outage: when, short: total - balance.cents, names };
+      }
+    }
+    return { outage: null, short: 0, names: [] };
+  }
+
+  function renewalGroups(items, today, limit, currency) {
     const events = [];
 
     for (const { name, expire, cost } of items) {
       if (!expire || cost.period.once || !cost.cents) continue;
-      if (balance.currency && cost.currency && balance.currency !== cost.currency) continue;
+      if (currency && cost.currency && currency !== cost.currency) continue;
       let when = expire < today ? today : expire; // an expired service is paid for today, not from its old date
       for (let n = 0; when < limit && n < MAX_RENEWALS; n++) {
         events.push({ when, name, cents: cost.cents });
         when = addPeriod(when, cost.period);
       }
     }
-    if (!events.length) return null;
-
     events.sort((a, b) => a.when - b.when);
-    let left = balance.cents;
+    const groups = [];
+    let total = 0;
     for (let i = 0; i < events.length;) {
       let j = i;
-      let total = 0;
       while (j < events.length && events[j].when.getTime() === events[i].when.getTime()) total += events[j++].cents;
-      if (total > left) {
-        const names = events.slice(i, j).sort((a, b) => b.cents - a.cents).map((e) => e.name);
-        return { outage: events[i].when, short: total - left, names };
-      }
-      left -= total;
+      groups.push({ when: events[i].when, total, charges: events.slice(i, j) });
       i = j;
     }
-    return { outage: null, short: 0, names: [] };
+    return groups;
   }
 
   /* ---- the top-up slider: "if I add this much, how long does everything live?" ---- */
@@ -213,18 +218,10 @@
     return total;
   }
 
-  // The slider is not linear: small sums need fine steps, big ones do not. position 0..1 -> cents, rounded to a
-  // sensible step (10 up to 200, 50 up to 1000, 100 up to 5000, 500 above).
-  const TOPUP_STEPS = [[200, 10], [1000, 50], [5000, 100], [Infinity, 500]];
-  const topUpStep = (units) => TOPUP_STEPS.find(([limit]) => units < limit)[1];
-
-  function topUpFromSlider(position, maxCents) {
-    const units = (maxCents / 100) * position * position;
-    const step = topUpStep(units);
-    return Math.round(units / step) * step * 100;
+  function topUpStops(items, today, balance) {
+    const groups = renewalGroups(items, today, addMonths(today, 2), balance.currency);
+    return [0, ...groups.map(({ total }) => total - balance.cents).filter((cents) => cents > 0)];
   }
-
-  const sliderFromTopUp = (cents, maxCents) => (maxCents > 0 ? Math.min(1, Math.sqrt(Math.max(0, cents) / maxCents)) : 0);
 
   // Words for a `coverage` result: { head, tail }.
   function coverageText(result, today, currency) {
@@ -569,7 +566,7 @@
       formatMoney, formatMoneyMap, formatDate, plural, daysUntil,
       extractIps, parseTrafficValue, subnetHosts, formatNetplan, formatIpList, widenIpsUrl, uniqueNames,
       widenTicketsUrl, isTicketsUrl, sortTicketsNewestFirst, serverFloatingRequest, mergeServerFloating,
-      cherryBilling, coverage, coverAllCents, topUpFromSlider, sliderFromTopUp, coverageText, parseIpList,
+      cherryBilling, coverage, coverAllCents, topUpStops, coverageText, parseIpList,
     };
     return;
   }
@@ -897,28 +894,31 @@
   function topUpControl(model, balance, today) {
     if (!balance || !model.runway || !model.runway.outage) return null; // nothing to cover
     const currency = balance.currency;
-    const toYear = Math.max(0, coverAllCents(model.items, today, 12, currency) - balance.cents);
-    const maxCents = Math.max(toYear, 10000);
-
-    const range = h('input', { type: 'range', class: 'hl-range', min: 0, max: 1000, step: 1, 'aria-label': 'Сумма пополнения' });
-    const input = h('input', { type: 'number', class: 'hl-topup-input', min: 0, step: 10, 'aria-label': 'Сумма пополнения' });
+    const stops = topUpStops(model.items, today, balance);
+    if (stops.length < 2) return null;
+    const maxCents = stops[stops.length - 1];
+    const range = h('input', { type: 'range', class: 'hl-range', min: 0, max: stops.length - 1, step: 1, 'aria-label': 'Сумма пополнения' });
+    const input = h('input', { type: 'number', class: 'hl-topup-input', min: 0, max: maxCents / 100, step: '0.01', 'aria-label': 'Сумма пополнения' });
     const head = h('div', { class: 'hl-topup-head' });
     const tail = h('div', { class: 'hl-sub' });
 
     const update = (cents, source) => {
+      cents = Math.min(maxCents, Math.max(0, cents));
       state.topUp = cents;
       store.set('topUp', cents);
-      if (source !== 'range') range.value = String(Math.round(1000 * sliderFromTopUp(cents, maxCents)));
+      if (source !== 'range') range.value = String(stops.findLastIndex((stop) => stop <= cents));
+      range.setAttribute('aria-valuetext', formatMoney(cents, currency));
       if (source !== 'input') input.value = String(cents / 100);
       const text = coverageText(coverage(model.items, balance, cents, today), today, currency);
       head.textContent = `Баланс ${formatMoney(balance.cents + cents, currency)}: ${text ? text.head : 'нечего считать'}`;
       tail.textContent = text ? text.tail : '';
     };
-    range.addEventListener('input', () => update(topUpFromSlider(Number(range.value) / 1000, maxCents), 'range'));
+    range.addEventListener('input', () => update(stops[Number(range.value)], 'range'));
     input.addEventListener('input', () => update(Math.max(0, Math.round((parseFloat(input.value) || 0) * 100)), 'input'));
+    input.addEventListener('change', () => update(state.topUp, 'preset'));
 
     const need = model.topUp[currency] > 0 ? model.topUp[currency] : 0;
-    const full = need
+    const full = need && state.months <= 2 && need <= maxCents
       ? h('button', { type: 'button', class: 'hl-toggle', title: 'Столько, чтобы всё дожило до выбранной даты', onclick: () => update(need, 'preset') },
         `на ${state.months} мес: ${formatMoney(need, currency)}`)
       : null;

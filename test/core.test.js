@@ -387,21 +387,19 @@ test('cherryBilling copes with missing data', () => {
   assert.deepEqual(empty, { rows: [], balance: null, notes: [] });
 });
 
-test('top-up slider: positions map to rounded amounts and back', () => {
-  const max = 100000; // 1000.00
-  assert.equal(core.topUpFromSlider(0, max), 0);
-  assert.equal(core.topUpFromSlider(1, max), 100000);
-  assert.equal(core.topUpFromSlider(0.5, max), 25000); // 250: step 50
-  assert.equal(core.topUpFromSlider(0.1, max), 1000); // 10
-  assert.equal(core.topUpFromSlider(0.2, 2500000), 100000); // 25 000 * 0.04 = 1000
-  for (const cents of [0, 1000, 25000, 100000]) {
-    const back = core.topUpFromSlider(core.sliderFromTopUp(cents, max), max);
-    assert.equal(back, cents);
-  }
-  assert.equal(core.sliderFromTopUp(5, 0), 0);
-  assert.equal(core.sliderFromTopUp(200000, max), 1);
+test('top-up slider stops cover entire charge dates and end after two months', () => {
+  const today = new Date(2026, 11, 15);
+  const balance = { cents: 1000, currency: '€' };
+  const rows = [
+    { name: 'a', expire: '2026-12-24', cost: '15 EUR / Month' },
+    { name: 'b', expire: '2026-12-24', cost: '20 EUR / Month' },
+    { name: 'c', expire: '2027-02-15', cost: '50 EUR / Month' },
+  ];
+  const { items } = core.analyze(rows, { today, months: 2, balance });
+  assert.deepEqual(core.topUpStops(items, today, balance), [0, 2500, 6000]);
+  assert.deepEqual(core.coverage(items, balance, 2499, today).outage, new Date(2026, 11, 24));
+  assert.deepEqual(core.coverage(items, balance, 2500, today).outage, new Date(2027, 0, 24));
 });
-
 test('coverage: more balance moves the first outage later', () => {
   const today = new Date(2026, 10, 17);
   const rows = [
