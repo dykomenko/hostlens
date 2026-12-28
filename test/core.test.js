@@ -375,8 +375,11 @@ test('cherryBilling: fixed-term servers by next_payment_at, hourly resources as 
 
   const model = core.analyze(rows, { today, months: 1, balance });
   assert.equal(model.items.length, 3);
-  // 49 + 259 per month, plus 14.11 a day for 30 days
-  assert.equal(model.monthly['€'], 4900 + 25900 + 1411 * 30);
+  // Accumulate 720 hours at 0.588 EUR before rounding.
+  assert.equal(model.monthly['€'], 4900 + 25900 + 42336);
+  assert.equal(model.due['€'], model.monthly['€']);
+  assert.equal(core.topUpStops(model.items, today, balance).at(-1), model.topUp['€']);
+  assert.equal(core.coverAllCents(model.items, today, 1, '€'), model.due['€']);
   assert.equal(model.nextExpiry.getDate(), 24); // the hourly row is never "the nearest renewal"
   assert.equal(model.runway.outage.getTime(), today.getTime()); // 12.38 does not cover a day of hourly resources
 });

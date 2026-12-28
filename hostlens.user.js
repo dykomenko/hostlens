@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HostLens: итоги, IP и трафик в кабинетах хостингов
 // @namespace    https://github.com/dykomenko/hostlens
-// @version      2.6.0
+// @version      2.6.1
 // @description  Дополняет кабинеты хостингов: суммарная стоимость, сколько доплатить, чтобы всё работало ещё месяц (BILLmanager: Senko, WAIcore; H2 Nexus, Cherry Servers; WHMCS: Avoro), в списке услуг Avoro ещё IP, трафик и срок оплаты, а у подсетей Cherry Servers кнопка копирования IP для netplan.
 // @author       dykomenko
 // @license      MIT
@@ -176,15 +176,21 @@
     return { outage: null, short: 0, names: [] };
   }
 
+  // Hourly rates can have fractions of a cent. Round only the accumulated charge.
+  function chargeCents(cost, periods) {
+    return Math.round((cost.dailyCents ?? cost.cents) * periods);
+  }
+
   function renewalGroups(items, today, limit, currency) {
     const events = [];
 
     for (const { name, expire, cost } of items) {
-      if (!expire || cost.period.once || !cost.cents) continue;
+      if (!expire || cost.period.once || !(cost.dailyCents ?? cost.cents)) continue;
       if (currency && cost.currency && currency !== cost.currency) continue;
       let when = expire < today ? today : expire; // an expired service is paid for today, not from its old date
       for (let n = 0; when < limit && n < MAX_RENEWALS; n++) {
-        events.push({ when, name, cents: cost.cents });
+        const cents = chargeCents(cost, n + 1) - chargeCents(cost, n);
+        if (cents) events.push({ when, name, cents });
         if (cost.single) break;
         when = addPeriod(when, cost.period);
       }
@@ -212,9 +218,9 @@
     const horizon = addMonths(today, months);
     let total = 0;
     for (const { expire, cost } of items) {
-      if (!expire || cost.period.once || !cost.cents) continue;
+      if (!expire || cost.period.once || !(cost.dailyCents ?? cost.cents)) continue;
       if (currency && cost.currency && currency !== cost.currency) continue;
-      total += (cost.single ? Number(expire < horizon) : renewalsNeeded(expire, cost.period, today, horizon)) * cost.cents;
+      total += chargeCents(cost, cost.single ? Number(expire < horizon) : renewalsNeeded(expire, cost.period, today, horizon));
     }
     return total;
   }
@@ -268,13 +274,14 @@
       if (cost.periodGuessed) issues.guessedPeriod++;
 
       if (row.invoice) cost.single = true;
+      if (row.continuous && row.hourlyRate > 0) cost.dailyCents = row.hourlyRate * 2400;
       const recurring = !cost.period.once && !cost.single;
       const expire = parseDate(row.expire);
       const renewals = cost.single ? Number(!!expire && expire < horizon)
         : recurring && expire ? renewalsNeeded(expire, cost.period, today, horizon) : 0;
-      const dueCents = renewals * cost.cents;
+      const dueCents = chargeCents(cost, renewals);
 
-      if (recurring) sumInto(monthly, cost.currency, cost.cents / periodInMonths(cost.period));
+      if (recurring) sumInto(monthly, cost.currency, (cost.dailyCents ?? cost.cents) / periodInMonths(cost.period));
       if (dueCents) sumInto(due, cost.currency, dueCents);
       // `continuous` rows (hourly billing) have no renewal date to speak of, so they never count as "the nearest one".
       if (recurring && expire && !row.continuous && (!nextExpiry || expire < nextExpiry)) nextExpiry = expire;
@@ -599,6 +606,7 @@
         expire: ymd,
         cost: `${(resources.price * 24).toFixed(2)} ${resources.currency} / День`,
         continuous: true,
+        hourlyRate: resources.price,
       });
     }
     if (ending) notes.push(`Серверы с назначенным удалением не учтены: ${ending}.`);
