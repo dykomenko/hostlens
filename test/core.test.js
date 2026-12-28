@@ -387,7 +387,7 @@ test('cherryBilling copes with missing data', () => {
   assert.deepEqual(empty, { rows: [], balance: null, notes: [] });
 });
 
-test('top-up slider stops cover entire charge dates and end after two months', () => {
+test('top-up slider stops cover entire charge dates and end after one month', () => {
   const today = new Date(2026, 11, 15);
   const balance = { cents: 1000, currency: '€' };
   const rows = [
@@ -396,7 +396,7 @@ test('top-up slider stops cover entire charge dates and end after two months', (
     { name: 'c', expire: '2027-02-15', cost: '50 EUR / Month' },
   ];
   const { items } = core.analyze(rows, { today, months: 2, balance });
-  assert.deepEqual(core.topUpStops(items, today, balance), [0, 2500, 6000]);
+  assert.deepEqual(core.topUpStops(items, today, balance), [0, 2500]);
   assert.deepEqual(core.coverage(items, balance, 2499, today).outage, new Date(2026, 11, 24));
   assert.deepEqual(core.coverage(items, balance, 2500, today).outage, new Date(2027, 0, 24));
 });
@@ -431,4 +431,39 @@ test('parseIpList takes commas, spaces and lines, drops masks and repeats', () =
     ['88.216.63.50', '88.216.63.52', '88.216.63.59', '88.216.63.64']);
   assert.deepEqual(core.parseIpList('10.0.0.1/32\n10.0.0.2\r\n10.0.0.1'), ['10.0.0.1', '10.0.0.2']);
   assert.deepEqual(core.parseIpList('нет адресов 999.1.1.1'), []);
+});
+
+test('H2 forecast dates cross New Year and support both locales', () => {
+  const today = new Date(2026, 11, 28);
+  assert.equal(core.h2Date('не хватит, 7 янв', today), '07.01.2027');
+  assert.equal(core.h2Date('Dec 31', today), '31.12.2026');
+  assert.equal(core.h2Date('31 фев', today), null);
+  assert.equal(core.h2Date('1 мая', today), '01.05.2027');
+});
+
+test('Cherry counts a payable period once even if next_payment_at already moved', () => {
+  const today = new Date(2026, 3, 10);
+  const credit = { account: { remaining: 5, currency: 'EUR' } };
+  const doc = { id: 1, model: 'sale.order', state: 'sale', amount_total: 20, currency: 'EUR',
+    date_due: '2026-04-15', document_lines: [{ package_id: 2, server_hostname: 'demo',
+      date_from: '2026-04-15', date_to: '2026-05-15' }] };
+  function calculate(next, documents) {
+    const servers = [{ id: 2, hostname: 'demo', pricing: {
+      next_payment_at: next, unit: 'Month', price_total: 20, currency: 'EUR' } }];
+    const { rows, balance } = core.cherryBilling({ servers, credit, today, documents });
+    return core.analyze(rows, { today, balance, months: 1 });
+  }
+  for (const next of ['2026-04-15', '2026-05-15']) {
+    const model = calculate(next, [doc, doc]);
+    assert.deepEqual(model.monthly, { '€': 2000 });
+    assert.equal(model.topUp['€'], 1500);
+    assert.deepEqual(model.runway.outage, new Date(2026, 3, 15));
+    assert.deepEqual(core.topUpStops(model.items, today, { cents: 500, currency: '€' }), [0, 1500]);
+    assert.equal(core.coverAllCents(model.items, today, 2, '€'), 4000);
+  }
+  const paid = { ...doc, model: 'account.invoice', state: 'paid' };
+  assert.deepEqual(calculate('2026-05-15', [paid]).due, {});
+  const partial = { ...paid, state: 'partial', payments: [{ status: 'paid', amount: 8 }] };
+  assert.equal(calculate('2026-05-15', [partial]).topUp['€'], 700);
+  assert.equal(core.payableDocument({ ...partial, invoice_type: 'out_refund' }), false);
 });

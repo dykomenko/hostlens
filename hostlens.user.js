@@ -1,13 +1,13 @@
 // ==UserScript==
 // @name         HostLens: итоги, IP и трафик в кабинетах хостингов
 // @namespace    https://github.com/dykomenko/hostlens
-// @version      2.5.9
-// @description  Дополняет кабинеты хостингов: суммарная стоимость, сколько доплатить, чтобы всё работало ещё месяц (BILLmanager: Senko, WAIcore, H2 Nexus; WHMCS: Avoro), в списке услуг Avoro ещё IP, трафик и срок оплаты, а у подсетей Cherry Servers кнопка копирования IP для netplan.
+// @version      2.6.0
+// @description  Дополняет кабинеты хостингов: суммарная стоимость, сколько доплатить, чтобы всё работало ещё месяц (BILLmanager: Senko, WAIcore; H2 Nexus, Cherry Servers; WHMCS: Avoro), в списке услуг Avoro ещё IP, трафик и срок оплаты, а у подсетей Cherry Servers кнопка копирования IP для netplan.
 // @author       dykomenko
 // @license      MIT
 // @match        https://my.senko.digital/billmgr*
 // @match        https://my.waicore.com/billmgr*
-// @match        https://my.h2.nexus/billmgr*
+// @match        https://my.h2.nexus/*
 // @match        https://avoro.eu/cp/clientarea.php*
 // @match        https://portal.cherryservers.com/*
 // @run-at       document-start
@@ -185,6 +185,7 @@
       let when = expire < today ? today : expire; // an expired service is paid for today, not from its old date
       for (let n = 0; when < limit && n < MAX_RENEWALS; n++) {
         events.push({ when, name, cents: cost.cents });
+        if (cost.single) break;
         when = addPeriod(when, cost.period);
       }
     }
@@ -213,13 +214,13 @@
     for (const { expire, cost } of items) {
       if (!expire || cost.period.once || !cost.cents) continue;
       if (currency && cost.currency && currency !== cost.currency) continue;
-      total += renewalsNeeded(expire, cost.period, today, horizon) * cost.cents;
+      total += (cost.single ? Number(expire < horizon) : renewalsNeeded(expire, cost.period, today, horizon)) * cost.cents;
     }
     return total;
   }
 
   function topUpStops(items, today, balance) {
-    const groups = renewalGroups(items, today, addMonths(today, 2), balance.currency);
+    const groups = renewalGroups(items, today, addMonths(today, 1), balance.currency);
     return [0, ...groups.map(({ total }) => total - balance.cents).filter((cents) => cents > 0)];
   }
 
@@ -266,9 +267,11 @@
       }
       if (cost.periodGuessed) issues.guessedPeriod++;
 
-      const recurring = !cost.period.once;
+      if (row.invoice) cost.single = true;
+      const recurring = !cost.period.once && !cost.single;
       const expire = parseDate(row.expire);
-      const renewals = recurring && expire ? renewalsNeeded(expire, cost.period, today, horizon) : 0;
+      const renewals = cost.single ? Number(!!expire && expire < horizon)
+        : recurring && expire ? renewalsNeeded(expire, cost.period, today, horizon) : 0;
       const dueCents = renewals * cost.cents;
 
       if (recurring) sumInto(monthly, cost.currency, cost.cents / periodInMonths(cost.period));
@@ -512,13 +515,20 @@
     return extra.length ? serverList.concat(extra) : serverList;
   }
 
+  // Same payable states as Cherry's Pay action. A receipt or a refund is never a renewal.
+  function payableDocument(doc) {
+    return ['sale.order', 'account.invoice'].includes(doc.model) && doc.invoice_type !== 'out_refund'
+      && ['sale', 'partial', 'not_paid'].includes(doc.state);
+  }
+
   // Cherry Servers: what the portal's API knows about money, turned into the rows `analyze` takes.
   // servers: GET /v1/projects/<id>/servers (pricing, plan, termination_date), credit: GET /v1/teams/<id> -> credit.
   // Fixed-term servers are charged on pricing.next_payment_at; everything billed by the hour (floating IPs, subnets,
   // storage...) is one number in credit.resources.pricing, which becomes a daily row so the balance runs down with it.
-  function cherryBilling({ servers, credit, today }) {
+  function cherryBilling({ servers, credit, today, documents = [] }) {
     const rows = [];
     const notes = [];
+    const byId = new Map();
     let ending = 0;
     for (const server of servers || []) {
       const pricing = server && server.pricing;
@@ -527,6 +537,7 @@
         ending++; // will be removed on its own: nothing to renew
         continue;
       }
+      byId.set(String(server.id), rows.length);
       const plan = server.plan && (server.plan.title || server.plan.name);
       rows.push({
         name: server.hostname || server.name || String(server.id),
@@ -534,6 +545,47 @@
         status: '',
         expire: pricing.next_payment_at,
         cost: `${pricing.price_total} ${pricing.currency} / ${pricing.unit}`,
+      });
+    }
+
+    if (!documents) notes.push('Счета Cherry недоступны. Сумма может быть занижена.');
+    const seen = new Set();
+    for (const doc of documents || []) {
+      if (!payableDocument(doc) || seen.has(doc.id)) continue;
+      seen.add(doc.id);
+      const lines = doc.document_lines || [];
+      const matched = [];
+      for (const line of lines) {
+        if (!line.server_hostname) continue;
+        const row = rows[byId.get(String(line.parent_package_id || line.package_id))];
+        if (row) matched.push({ row, line });
+      }
+      if (!matched.length) {
+        notes.push('Есть открытый счёт без привязки к серверу. Проверьте Invoices.');
+        continue;
+      }
+      const paid = (doc.payments || []).filter(p => ['paid', 'in_payment'].includes(p.status))
+        .reduce((sum, p) => sum + Number(p.amount), 0);
+      const cents = Math.round((Number(doc.amount_total) - paid) * 100);
+      const due = doc.date_due || matched[0].line.date_from;
+      if (!parseDate(due) || !Number.isFinite(cents) || !doc.currency) {
+        notes.push('Не удалось разобрать открытый счёт Cherry.');
+        continue;
+      }
+      // The portal can expose either boundary of the invoiced period as next_payment_at.
+      // Charge the document once and resume normal renewals at the end of that period.
+      for (const { row, line } of matched) {
+        const next = parseDate(row.expire);
+        const start = parseDate(line.date_from || due);
+        const end = parseDate(line.date_to);
+        if (end && start && end > start && (!next || (next >= start && next < end) || +next === +parseDate(due))) {
+          row.expire = line.date_to;
+        }
+      }
+      if (cents <= 0) continue;
+      rows.push({
+        invoice: true, name: 'К оплате по счёту', note: [...new Set(matched.map(m => m.row.name))].join(', '),
+        expire: due, cost: (cents / 100).toFixed(2) + ' ' + doc.currency,
       });
     }
 
@@ -566,7 +618,7 @@
       formatMoney, formatMoneyMap, formatDate, plural, daysUntil,
       extractIps, parseTrafficValue, subnetHosts, formatNetplan, formatIpList, widenIpsUrl, uniqueNames,
       widenTicketsUrl, isTicketsUrl, sortTicketsNewestFirst, serverFloatingRequest, mergeServerFloating,
-      cherryBilling, coverage, coverAllCents, topUpStops, coverageText, parseIpList,
+      h2Date, payableDocument, cherryBilling, coverage, coverAllCents, topUpStops, coverageText, parseIpList,
     };
     return;
   }
@@ -579,7 +631,6 @@
    * ------------------------------------------------------------------ */
 
   const PANEL_CLASS = 'hl-panel';
-  const HORIZONS = [1, 2, 3, 6, 12];
 
   const store = {
     get(key, fallback) {
@@ -597,9 +648,7 @@
     },
   };
 
-  const savedMonths = store.get('months', 1);
   const state = {
-    months: HORIZONS.includes(savedMonths) ? savedMonths : 1,
     open: store.get('open', false) === true,
     topUp: Math.max(0, Number(store.get('topUp', 0)) || 0), // the slider's amount, in cents
   };
@@ -612,21 +661,18 @@
       color: var(--isp-text-main, inherit); font-size: 13px; line-height: 1.4;
     }
     .${PANEL_CLASS}.hl-block { margin: 16px 0; border: 1px solid rgba(127, 127, 127, .35); border-radius: 8px; }
-    .${PANEL_CLASS} .hl-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px 36px; }
+    .${PANEL_CLASS} .hl-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px clamp(18px, 4vw, 56px); }
     .${PANEL_CLASS} .hl-label { color: var(--isp-text-additional, #707070); font-size: 12px; white-space: nowrap; }
     .${PANEL_CLASS} .hl-value { font-size: 20px; font-weight: 600; line-height: 1.3; white-space: nowrap; font-variant-numeric: tabular-nums; }
     .${PANEL_CLASS} .hl-sub { color: var(--isp-text-additional, #707070); font-size: 12px; }
-    .${PANEL_CLASS} .hl-value--ok { color: var(--isp-text-success, #1a8f43); }
-    .${PANEL_CLASS} .hl-value--due { color: var(--isp-text-danger, #c62828); }
     .${PANEL_CLASS} .hl-spacer { flex: 1 1 auto; }
     .${PANEL_CLASS} .hl-toggle {
       align-self: center; padding: 2px 0; border: 0; background: none; cursor: pointer;
       color: var(--isp-text-interactive, #2563eb); font: inherit;
     }
-    .${PANEL_CLASS} .hl-select {
-      margin-left: 4px; padding: 0 2px; font: inherit; color: inherit; cursor: pointer;
-      background: transparent; border: 1px solid rgba(127, 127, 127, .45); border-radius: 4px;
-    }
+    .${PANEL_CLASS} .hl-summary { margin-top: 12px; }
+    .${PANEL_CLASS}.hl-h2 { border-radius: 22px; padding: 18px 22px; color: inherit; margin: 0; min-width: 0; }
+    .${PANEL_CLASS}.hl-h2 :is(.hl-label,.hl-sub,.hl-muted,th,.hl-toggle) { color: inherit; opacity: .76; }
     .${PANEL_CLASS} .hl-warn { margin-top: 8px; color: var(--isp-text-warning, #b26a00); font-size: 12px; }
     .${PANEL_CLASS} .hl-topup {
       display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 12px; padding-top: 10px;
@@ -745,18 +791,14 @@
     }
     .${PANEL_CLASS}.hl-cherry .hl-label, .${PANEL_CLASS}.hl-cherry .hl-sub, .${PANEL_CLASS}.hl-cherry .hl-table th,
     .${PANEL_CLASS}.hl-cherry .hl-table .hl-muted { color: #64748b; }
-    .${PANEL_CLASS}.hl-cherry .hl-value--ok { color: #15803d; }
-    .${PANEL_CLASS}.hl-cherry .hl-value--due { color: #dc2626; }
     .${PANEL_CLASS}.hl-cherry .hl-toggle { color: #2563eb; }
     .${PANEL_CLASS}.hl-cherry .hl-warn { color: #b45309; }
     html.dark .${PANEL_CLASS}.hl-cherry { background: #13161f; border-color: #262b38; color: #e5e7eb; }
     html.dark .${PANEL_CLASS}.hl-cherry .hl-label, html.dark .${PANEL_CLASS}.hl-cherry .hl-sub,
     html.dark .${PANEL_CLASS}.hl-cherry .hl-table th, html.dark .${PANEL_CLASS}.hl-cherry .hl-table .hl-muted { color: #9ca3af; }
-    html.dark .${PANEL_CLASS}.hl-cherry .hl-value--ok { color: #4ade80; }
-    html.dark .${PANEL_CLASS}.hl-cherry .hl-value--due { color: #f87171; }
     html.dark .${PANEL_CLASS}.hl-cherry .hl-toggle { color: #60a5fa; }
     html.dark .${PANEL_CLASS}.hl-cherry .hl-warn { color: #fbbf24; }
-    html.dark .${PANEL_CLASS}.hl-cherry .hl-select, html.dark .${PANEL_CLASS}.hl-cherry .hl-topup-input { color-scheme: dark; border-color: #374151; }
+    html.dark .${PANEL_CLASS}.hl-cherry .hl-topup-input { color-scheme: dark; border-color: #374151; }
     html.dark .${PANEL_CLASS}.hl-cherry .hl-range { color-scheme: dark; accent-color: #3b82f6; }
     html.dark .${PANEL_CLASS}.hl-cherry .hl-topup { border-top-color: #262b38; }
     html.dark .${PANEL_CLASS}.hl-cherry .hl-table th, html.dark .${PANEL_CLASS}.hl-cherry .hl-table td { border-bottom-color: #262b38; }
@@ -872,21 +914,10 @@
   /* ---- the totals panel, shared by every site ---- */
 
   // "How long until the first service switches off at the current balance".
-  function runwayTile(runway, today) {
-    if (!runway) return null;
-    const label = h('div', { class: 'hl-label' }, 'Баланса хватит до');
-    if (!runway.outage) {
-      return h('div', { class: 'hl-tile' }, label,
-        h('div', { class: 'hl-value hl-value--ok' }, `✓ ${RUNWAY_MONTHS / 12}+ года`),
-        h('div', { class: 'hl-sub' }, 'все продления покрыты'));
-    }
-    const days = daysBetween(runway.outage, today);
-    const extra = runway.names.length - 2;
-    const names = runway.names.slice(0, 2).join(', ') + (extra > 0 ? ` и ещё ${extra}` : '');
-    return h('div', { class: 'hl-tile' }, label,
-      h('div', { class: 'hl-value' + (days <= 7 ? ' hl-value--due' : '') }, formatDate(runway.outage)),
-      h('div', { class: 'hl-sub' }, `${daysUntil(runway.outage, today)} · первое отключение`),
-      h('div', { class: 'hl-sub' }, `не хватит на: ${names}`));
+  function monthCoverage(result, today) {
+    if (!result) return '—';
+    if (!result.outage || result.outage >= addMonths(today, 1)) return 'На месяц';
+    return formatDate(result.outage);
   }
 
   // The slider under the tiles: drag to pick a top-up amount, see how long that keeps everything alive.
@@ -900,8 +931,6 @@
     const range = h('input', { type: 'range', class: 'hl-range', min: 0, max: stops.length - 1, step: 1, 'aria-label': 'Сумма пополнения' });
     const input = h('input', { type: 'number', class: 'hl-topup-input', min: 0, max: maxCents / 100, step: '0.01', 'aria-label': 'Сумма пополнения' });
     const head = h('div', { class: 'hl-topup-head' });
-    const tail = h('div', { class: 'hl-sub' });
-
     const update = (cents, source) => {
       cents = Math.min(maxCents, Math.max(0, cents));
       state.topUp = cents;
@@ -909,25 +938,18 @@
       if (source !== 'range') range.value = String(stops.findLastIndex((stop) => stop <= cents));
       range.setAttribute('aria-valuetext', formatMoney(cents, currency));
       if (source !== 'input') input.value = String(cents / 100);
-      const text = coverageText(coverage(model.items, balance, cents, today), today, currency);
-      head.textContent = `Баланс ${formatMoney(balance.cents + cents, currency)}: ${text ? text.head : 'нечего считать'}`;
-      tail.textContent = text ? text.tail : '';
+      const date = monthCoverage(coverage(model.items, balance, cents, today), today);
+      head.textContent = !cents ? '' : date === 'На месяц' ? 'Хватит на месяц' : 'Хватит до ' + date;
     };
     range.addEventListener('input', () => update(stops[Number(range.value)], 'range'));
     input.addEventListener('input', () => update(Math.max(0, Math.round((parseFloat(input.value) || 0) * 100)), 'input'));
     input.addEventListener('change', () => update(state.topUp, 'preset'));
 
-    const need = model.topUp[currency] > 0 ? model.topUp[currency] : 0;
-    const full = need && state.months <= 2 && need <= maxCents
-      ? h('button', { type: 'button', class: 'hl-toggle', title: 'Столько, чтобы всё дожило до выбранной даты', onclick: () => update(need, 'preset') },
-        `на ${state.months} мес: ${formatMoney(need, currency)}`)
-      : null;
-
     update(state.topUp, 'init');
     return h('div', { class: 'hl-topup' },
       h('div', { class: 'hl-label' }, 'Если пополнить на'),
-      range, input, h('span', { class: 'hl-label' }, currency), full,
-      h('div', { class: 'hl-topup-result' }, head, tail));
+      range, input, h('span', { class: 'hl-label' }, currency),
+      h('div', { class: 'hl-topup-result', 'aria-live': 'polite' }, head));
   }
 
   // view: { model, balance, today, notes: [string] }
@@ -937,50 +959,13 @@
     const positiveTopUp = Object.fromEntries(Object.entries(model.topUp).filter(([, cents]) => cents > 0));
     const covered = Object.keys(positiveTopUp).length === 0;
 
-    const leftover = balance && Object.keys(model.due).length
-      ? formatMoney(balance.cents - (Object.values(model.due)[0] || 0), balance.currency)
-      : null;
-
-    const select = h(
-      'select',
-      {
-        class: 'hl-select',
-        'aria-label': 'На сколько месяцев вперёд считать',
-        onchange: (e) => {
-          state.months = Number(e.target.value);
-          store.set('months', state.months);
-          refreshPanels();
-        },
-      },
-      HORIZONS.map((n) => {
-        const option = h('option', { value: n }, `ещё ${n} мес`);
-        option.selected = n === state.months;
-        return option;
-      }),
-    );
-
+    const until = monthCoverage(model.runway, today);
+    const tile = (label, value) => h('div', { class: 'hl-tile' },
+      h('div', { class: 'hl-label' }, label), h('div', { class: 'hl-value' }, value));
     const tiles = [
-      h('div', { class: 'hl-tile' },
-        h('div', { class: 'hl-label' }, 'Стоимость в месяц'),
-        h('div', { class: 'hl-value' }, formatMoneyMap(model.monthly, fallbackCurrency)),
-        h('div', { class: 'hl-sub' }, `${model.items.length} ${plural(model.items.length, 'услуга', 'услуги', 'услуг')}`)),
-      h('div', { class: 'hl-tile' },
-        h('div', { class: 'hl-label' }, 'Чтобы всё работало', select),
-        h('div', { class: 'hl-value' }, formatMoneyMap(model.due, fallbackCurrency)),
-        h('div', { class: 'hl-sub' }, `до ${formatDate(model.horizon)} · продлить ${model.dueCount} из ${model.items.length}`),
-        model.nextExpiry && h('div', { class: 'hl-sub' },
-          `ближайшее: ${formatDate(model.nextExpiry)} (${daysUntil(model.nextExpiry, today)})`)),
-      h('div', { class: 'hl-tile' },
-        h('div', { class: 'hl-label' }, 'Баланс'),
-        h('div', { class: 'hl-value' }, balance ? formatMoney(balance.cents, balance.currency) : '—'),
-        !balance && h('div', { class: 'hl-sub' }, 'не найден на странице')),
-      runwayTile(model.runway, today),
-      h('div', { class: 'hl-tile' },
-        h('div', { class: 'hl-label' }, 'Пополнить на'),
-        covered
-          ? h('div', { class: 'hl-value hl-value--ok' }, '✓ хватает')
-          : h('div', { class: 'hl-value hl-value--due' }, formatMoneyMap(positiveTopUp, fallbackCurrency)),
-        covered && leftover && h('div', { class: 'hl-sub' }, `останется ${leftover}`)),
+      tile(until === 'На месяц' ? 'Баланса хватит' : 'Баланса хватит до', until),
+      tile(balance ? 'Добавить на месяц' : 'Расходы на месяц',
+        covered ? formatMoney(0, fallbackCurrency) : formatMoneyMap(positiveTopUp, fallbackCurrency)),
     ];
 
     const toggle = h(
@@ -1014,8 +999,8 @@
         h('tbody', {}, sorted.map((item) => h('tr', {},
           h('td', {}, item.name, item.note && h('span', { class: 'hl-muted' }, `  ${item.note}`)),
           h('td', {}, item.continuous ? 'по часам' : item.expire ? formatDate(item.expire) : '—'),
-          h('td', { class: 'hl-num' }, item.continuous ? `${formatMoney(item.cost.cents, item.cost.currency)} / сут` : formatMoney(item.cost.cents, item.cost.currency)),
-          h('td', { class: 'hl-num' }, item.continuous ? `${item.renewals} сут` : String(item.renewals)),
+          h('td', { class: 'hl-num' }, item.cost.single ? '—' : item.continuous ? `${formatMoney(item.cost.cents, item.cost.currency)} / сут` : formatMoney(item.cost.cents, item.cost.currency)),
+          h('td', { class: 'hl-num' }, item.cost.single ? '—' : item.continuous ? `${item.renewals} сут` : String(item.renewals)),
           h('td', { class: 'hl-num' }, item.dueCents ? formatMoney(item.dueCents, item.cost.currency) : '—')))),
         h('tfoot', {}, h('tr', {},
           h('td', { colspan: 4 }, 'Итого к оплате'),
@@ -1024,7 +1009,14 @@
     panel.classList.toggle('hl-open', state.open);
     panel.replaceChildren(
       h('div', { class: 'hl-row' }, tiles, h('div', { class: 'hl-spacer' }), toggle),
-      ...[topUpControl(model, balance, today)].filter(Boolean),
+      ...(state.open ? [
+        h('div', { class: 'hl-sub hl-summary' }, [
+          balance && 'На балансе ' + formatMoney(balance.cents, balance.currency),
+          formatMoneyMap(model.monthly, fallbackCurrency) + ' в месяц',
+          'Расчёт до ' + formatDate(model.horizon),
+        ].filter(Boolean).join('  ·  ')),
+        topUpControl(model, balance, today),
+      ].filter(Boolean) : []),
       ...warnings.map((w) => h('div', { class: 'hl-warn' }, `⚠ ${w}`)),
       details,
     );
@@ -1054,9 +1046,53 @@
   let refreshPanels = () => {};
 
   /* ------------------------------------------------------------------ *
-   * Adapter: BILLmanager (Senko, WAIcore, H2 Nexus)
+   * Adapter: H2 Nexus
    * ------------------------------------------------------------------ */
 
+  function h2Date(text, today) {
+    const months = 'янв фев мар апр май июн июл авг сен окт ноя дек jan feb mar apr may jun jul aug sep oct nov dec';
+    const tokens = text.toLowerCase().replace(/мая/g, 'май').match(/[а-яёa-z]+|\d+/g) || [];
+    const day = Number(tokens.find(t => /^\d{1,2}$/.test(t)));
+    const month = months.split(' ').findIndex(m => tokens.some(t => t.startsWith(m)));
+    if (!day || month < 0) return null;
+    const year = Number(tokens.find(t => /^\d{4}$/.test(t))) || today.getFullYear() + Number(month % 12 < today.getMonth());
+    const date = new Date(year, month % 12, day);
+    return date.getDate() === day ? formatDate(date) : null;
+  }
+
+  function runH2() {
+    injectStyles();
+    refreshPanels = watchPage(() => {
+      const home = location.pathname === '/';
+      const anchor = home ? document.querySelector('.sheet.list .rows')?.closest('.sheet')
+        : location.pathname === '/billing' && document.querySelector('.due.tb');
+      for (const panel of document.querySelectorAll('.hl-h2')) {
+        if (!anchor || panel.previousElementSibling !== anchor) panel.remove();
+      }
+      if (!anchor) return;
+      const today = startOfDay(new Date());
+      const balance = parseMoney(textOf(document.querySelector('a.bal[href="/billing"]')));
+      const rows = [];
+      const links = document.querySelectorAll(home ? '.log li a[href^="/servers/"]' : '.due .tr a[href^="/servers/"]');
+      for (const link of links) {
+        const row = link.parentElement;
+        const price = home ? row.querySelector('.sum') : row.children[2];
+        const date = home ? price?.previousElementSibling : row.children[1];
+        const expire = h2Date(textOf(date), today);
+        if (expire && parseMoney(textOf(price))) rows.push({ name: textOf(link), cost: textOf(price) + ' / Month', expire });
+      }
+      if (!rows.length) return removePanelAfter(anchor);
+      const total = home && Number(textOf(document.querySelector('#st button')).match(/\d+/)?.[0]);
+      const notes = [];
+      if (rows.length < links.length || rows.length < total || (home && rows.length < anchor.querySelectorAll('.srv-n').length)) {
+        notes.push('Список списаний неполный. Проверьте прогноз в разделе «Оплата».');
+      }
+      mountPanel(anchor, { model: analyze(rows, { today, months: 1, balance }), balance, today, notes },
+        { block: true, extraClass: 'hl-h2 sheet glass' });
+    }, 250);
+  }
+
+  // Legacy BILLmanager (Senko, WAIcore, H2 Nexus).
   function runBillmanager() {
     const cellOf = (tr, name) => textOf(tr.querySelector(`td[data-table-column-name="${name}"]`));
 
@@ -1109,7 +1145,7 @@
         if (total != null && rows.length < total) {
           notes.push(`Загружено ${rows.length} из ${total} строк — прокрутите список или откройте остальные страницы, итог пока неполный.`);
         }
-        mountPanel(table, { model: analyze(rows, { today, months: state.months, balance }), balance, today, notes });
+        mountPanel(table, { model: analyze(rows, { today, months: 1, balance }), balance, today, notes });
       }
     }
 
@@ -1220,7 +1256,7 @@
         : ['Не удалось загрузить полный список услуг: учтены только строки, видимые сейчас (фильтр и страницы таблицы влияют на итог).'];
       const today = startOfDay(new Date());
       const balance = readBalance();
-      mountPanel(anchor, { model: analyze(rows, { today, months: state.months, balance }), balance, today, notes }, { block: true });
+      mountPanel(anchor, { model: analyze(rows, { today, months: 1, balance }), balance, today, notes }, { block: true });
     }
 
     /* ---- cache for IP and traffic ---- */
@@ -1703,7 +1739,8 @@
   // The portal's API is called with the same credentials the portal itself sends: the Authorization header of its
   // own requests is remembered here (in memory only) and used for read-only GETs to the same host, nothing else.
   const CHERRY_API = 'https://api.cherryservers.com';
-  const cherryApi = { auth: null };
+  const MESA = 'https://mesa.cherryservers.com';
+  const cherryApi = { auth: null, client: null, mesaAuth: null };
 
   function patchFloatingListing() {
     const page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
@@ -1713,7 +1750,12 @@
     proto.open = function (method, url, ...rest) {
       try {
         const u = new URL(url, location.href);
-        if (u.origin === CHERRY_API) this.__hlApi = true;
+        this.__hlApi = u.origin === CHERRY_API;
+        this.__hlMesa = u.origin === MESA;
+        if (this.__hlMesa) {
+          const match = /^\/api\/v\d+\/clients\/([\w.-]+)(?:\/|$)/.exec(u.pathname);
+          if (match) cherryApi.client = match[1];
+        }
         if (/\/v1\/(servers|projects)\/\d+\/ips$/.test(u.pathname)) {
           listing.total = null;
           const serverId = serverFloatingRequest(url, location.href);
@@ -1740,6 +1782,7 @@
     const setHeader = proto.setRequestHeader;
     proto.setRequestHeader = function (name, value) {
       if (this.__hlApi && /^authorization$/i.test(name)) cherryApi.auth = value;
+      if (this.__hlMesa && /^authorization$/i.test(name)) cherryApi.mesaAuth = value;
       if (this.__hlMerge && /^authorization$/i.test(name)) this.__hlMerge.auth = value;
       return setHeader.apply(this, arguments);
     };
@@ -1911,6 +1954,30 @@
       return response.json();
     }
 
+    async function openDocuments(team) {
+      if (!cherryApi.client) return null;
+      const base = MESA + '/api/v1/clients/' + cherryApi.client + '/teams/' + team + '/documents';
+      const get = async suffix => {
+        const res = await fetch(base + suffix, {
+          credentials: 'include', headers: cherryApi.mesaAuth ? { authorization: cherryApi.mesaAuth } : {},
+        });
+        if (!res.ok) throw new Error('Cherry invoices ' + res.status);
+        return { data: await res.json(), total: Number(res.headers.get('x-total-count')) };
+      };
+      const documents = [];
+      for (let offset = 0; offset < 2000;) {
+        const { data, total } = await get('?sort=order&limit=100&offset=' + offset);
+        if (!Array.isArray(data) || data.some(d => !d.model || (d.model !== 'account.payment' && !d.state))) return null;
+        for (const doc of data.filter(payableDocument)) {
+          const detail = doc.document_lines?.length ? doc : (await get('/' + encodeURIComponent(doc.id))).data;
+          documents.push({ ...doc, ...detail });
+        }
+        offset += data.length;
+        if (!data.length || (total ? offset >= total : data.length < 100)) return documents;
+      }
+      return null;
+    }
+
     // The team's credit pays for every project of the team, so every project's servers are counted.
     async function loadCherryBilling(team) {
       const [info, projects] = await Promise.all([cherryGet(`/v1/teams/${team}`), cherryGet(`/v1/teams/${team}/projects`)]);
@@ -1922,7 +1989,7 @@
           if (page.length < 100) break;
         }
       }
-      return { credit: info.credit, servers };
+      return { credit: info.credit, servers, documents: await openDocuments(team).catch(() => null) };
     }
 
     function scanBilling() {
@@ -1934,7 +2001,10 @@
       for (const panel of document.querySelectorAll('.hl-cherry')) {
         if (!anchor || panel.previousElementSibling !== anchor) panel.remove(); // left behind by another page or layout
       }
-      if (!anchor || !team) return;
+      if (!anchor || !team) {
+        if (/\/settings\/invoices/.test(location.pathname)) billing.at = 0;
+        return;
+      }
       if (cherryApi.auth && !billing.loading && (billing.team !== team[1] || Date.now() - billing.at > BILLING_TTL) && billing.failed < 3) {
         billing.loading = true;
         loadCherryBilling(team[1]).then(
@@ -1948,7 +2018,7 @@
       if (!billing.data || billing.team !== team[1]) return;
       const today = startOfDay(new Date());
       const { rows, balance, notes } = cherryBilling({ ...billing.data, today });
-      mountPanel(anchor, { model: analyze(rows, { today, months: state.months, balance }), balance, today, notes }, { block: true, extraClass: 'hl-cherry' });
+      mountPanel(anchor, { model: analyze(rows, { today, months: 1, balance }), balance, today, notes }, { block: true, extraClass: 'hl-cherry' });
     }
 
     function scan() {
@@ -2910,6 +2980,7 @@
   const start = () => {
     if (location.hostname === 'avoro.eu') runAvoro();
     else if (location.hostname === 'portal.cherryservers.com') runCherry();
+    else if (location.hostname === 'my.h2.nexus' && !location.pathname.startsWith('/billmgr')) runH2();
     else runBillmanager();
   };
 
