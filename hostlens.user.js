@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         HostLens: итоги, IP и трафик в кабинетах хостингов
 // @namespace    https://github.com/dykomenko/hostlens
-// @version      2.6.1
+// @version      2.6.2
 // @description  Дополняет кабинеты хостингов: суммарная стоимость, сколько доплатить, чтобы всё работало ещё месяц (BILLmanager: Senko, WAIcore; H2 Nexus, Cherry Servers; WHMCS: Avoro), в списке услуг Avoro ещё IP, трафик и срок оплаты, а у подсетей Cherry Servers кнопка копирования IP для netplan.
 // @author       dykomenko
 // @license      MIT
 // @match        https://my.senko.digital/billmgr*
-// @match        https://my.waicore.com/billmgr*
+// @match        https://my.waicore.com/*
 // @match        https://my.h2.nexus/*
 // @match        https://avoro.eu/cp/clientarea.php*
 // @match        https://portal.cherryservers.com/*

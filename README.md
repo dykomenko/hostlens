@@ -7,7 +7,7 @@ Userscript для [Tampermonkey](https://www.tampermonkey.net/), который 
 | Кабинет | Движок | Что добавляется |
 | --- | --- | --- |
 | `my.senko.digital` | BILLmanager | панель итогов под списком услуг |
-| `my.waicore.com` | BILLmanager | панель итогов под списком услуг |
+| `my.waicore.com` | BILLmanager | итоги под списком услуг при входе через `/` и `/billmgr` |
 | `my.h2.nexus` | H2 Nexus | итоги на главной и в разделе «Оплата» |
 | `avoro.eu` | WHMCS | панель итогов под списком услуг **и** IP, трафик и срок оплаты у каждой услуги |
 | `portal.cherryservers.com` | собственный портал (Vue) | панель итогов под списком серверов, копирование IP подсетей и floating IP (netplan / ubuntu / NetPulse), пакетные операции с floating IP, все тикеты поддержки с архивом |
